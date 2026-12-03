@@ -17,6 +17,13 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::*;
 use url::Url;
+
+/// POC patch: refuse all port/agent forwarding when this env var is set.
+fn deny_port_forwarding() -> bool {
+    std::env::var("WARPGATE_DENY_PORT_FORWARDING")
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
 use uuid::Uuid;
 use warpgate_common::auth::{
     AuthCredential, AuthResult, AuthSelector, AuthState, AuthStateUserInfo, CredentialKind,
@@ -1689,6 +1696,14 @@ impl ServerSession {
         params: DirectTCPIPParams,
         open_handle: ChannelOpenHandle,
     ) {
+        if deny_port_forwarding() {
+            warn!(%channel, "Refusing direct-tcpip channel: port forwarding disabled");
+            let id = self.channels.begin_client_open(channel, false, open_handle, None);
+            self.channels
+                .reject_client_open(id, ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return;
+        }
         info!(%channel, "Opening direct TCP/IP channel from {}:{} to {}:{}", params.originator_address, params.originator_port, params.host_to_connect, params.port_to_connect);
         let key = TrafficRecorderKey::Tcp(params.host_to_connect.clone(), params.port_to_connect);
         let metadata = SshRecordingMetadata::DirectTcpIp {
@@ -1717,6 +1732,14 @@ impl ServerSession {
         path: String,
         open_handle: ChannelOpenHandle,
     ) {
+        if deny_port_forwarding() {
+            warn!(%channel, "Refusing direct streamlocal channel: port forwarding disabled");
+            let id = self.channels.begin_client_open(channel, false, open_handle, None);
+            self.channels
+                .reject_client_open(id, ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return;
+        }
         info!(%channel, "Opening direct streamlocal channel to {}", path);
         let key = TrafficRecorderKey::Socket(path.clone());
         let metadata = SshRecordingMetadata::DirectSocket { path: path.clone() };
@@ -2116,6 +2139,11 @@ impl ServerSession {
     }
 
     async fn _tcpip_forward(&mut self, address: String, port: u32, reply: oneshot::Sender<bool>) {
+        if deny_port_forwarding() {
+            warn!(%address, %port, "Refusing remote port forward: port forwarding disabled");
+            let _ = reply.send(false);
+            return;
+        }
         info!(%address, %port, "Remote port forwarding requested");
         let _ = self.maybe_connect_remote().await;
         self.forward_request(RCCommand::ForwardTCPIP(address, port), reply);
@@ -2127,6 +2155,11 @@ impl ServerSession {
     }
 
     async fn _streamlocal_forward(&mut self, socket_path: String, reply: oneshot::Sender<bool>) {
+        if deny_port_forwarding() {
+            warn!(%socket_path, "Refusing remote socket forward: port forwarding disabled");
+            let _ = reply.send(false);
+            return;
+        }
         info!(%socket_path, "Remote UNIX socket forwarding requested");
         let _ = self.maybe_connect_remote().await;
         self.forward_request(RCCommand::StreamlocalForward(socket_path), reply);
@@ -2148,6 +2181,10 @@ impl ServerSession {
     }
 
     fn _agent_forward(&self, server_channel_id: ServerChannelId) -> Result<()> {
+        if deny_port_forwarding() {
+            warn!(%server_channel_id, "Refusing agent forwarding: port forwarding disabled");
+            return Ok(());
+        }
         let channel_id = self.map_channel(server_channel_id)?;
         debug!(channel=%channel_id, "Requested Agent Forwarding");
         self.send_command(RCCommand::Channel(
