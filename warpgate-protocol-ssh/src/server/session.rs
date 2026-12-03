@@ -1365,8 +1365,8 @@ impl ServerSession {
             }
 
             ServerHandlerEvent::AgentForward(channel, reply) => {
-                self._agent_forward(channel)?;
-                let _ = reply.send(true);
+                let allowed = self._agent_forward(channel)?;
+                let _ = reply.send(allowed);
             }
 
             ServerHandlerEvent::Disconnect => (),
@@ -2180,10 +2180,12 @@ impl ServerSession {
         });
     }
 
-    fn _agent_forward(&self, server_channel_id: ServerChannelId) -> Result<()> {
+    /// Returns whether the request was forwarded; `false` makes the caller
+    /// answer the client with a request failure.
+    fn _agent_forward(&self, server_channel_id: ServerChannelId) -> Result<bool> {
         if deny_port_forwarding() {
             warn!(%server_channel_id, "Refusing agent forwarding: port forwarding disabled");
-            return Ok(());
+            return Ok(false);
         }
         let channel_id = self.map_channel(server_channel_id)?;
         debug!(channel=%channel_id, "Requested Agent Forwarding");
@@ -2191,7 +2193,7 @@ impl ServerSession {
             channel_id,
             ChannelOperation::AgentForward,
         ))?;
-        Ok(())
+        Ok(true)
     }
 
     async fn _auth_publickey_offer(
