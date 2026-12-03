@@ -8,7 +8,7 @@ use warpgate_tls::TlsMode;
 use super::defaults::{
     _default_empty_string, _default_empty_vec, _default_mysql_port,
     _default_postgres_idle_timeout_str, _default_postgres_port, _default_rdp_port,
-    _default_ssh_ca_mount, _default_ssh_port, _default_username, _default_vnc_port,
+    _default_ssh_ca_mount, _default_ssh_port, _default_true, _default_username, _default_vnc_port,
 };
 use crate::secrets::{MaybeSecretRef, SecretRef, StoredSecrets};
 use crate::{Protocol, ProviderId, Secret, SshClientKeyId, StoredSecret, TargetGroupId, TargetId};
@@ -45,6 +45,11 @@ pub struct TargetSSHOptions {
     #[serde(default)]
     #[schemars(with = "Option<String>")]
     pub jump_host: Option<TargetId>,
+    /// Whether the client may use direct-tcpip, streamlocal, remote forwarding
+    /// or agent forwarding over this target's session. Defaults to true to
+    /// stay compatible with upstream behaviour; Lattice targets set it false.
+    #[serde(default = "_default_true")]
+    pub allow_port_forwarding: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Union, JsonSchema)]
@@ -687,6 +692,16 @@ mod tests {
     use crate::StoredSecrets;
 
     const REFERENCE: &str = "secret://vault-prod/secret/db#password";
+
+    #[test]
+    fn ssh_target_allows_port_forwarding_by_default_and_can_disable_it() {
+        let default: TargetSSHOptions = serde_json::from_str(r#"{"host":"h"}"#).unwrap();
+        assert!(default.allow_port_forwarding);
+
+        let disabled: TargetSSHOptions =
+            serde_json::from_str(r#"{"host":"h","allow_port_forwarding":false}"#).unwrap();
+        assert!(!disabled.allow_port_forwarding);
+    }
 
     fn ssh_options(auth: SSHTargetAuth) -> TargetOptions {
         let mut options: TargetSSHOptions = serde_json::from_str(r#"{"host":"h"}"#).unwrap();

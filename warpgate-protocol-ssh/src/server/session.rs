@@ -18,10 +18,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::*;
 use url::Url;
 
-/// POC patch: refuse all port/agent forwarding when this env var is set.
-fn deny_port_forwarding() -> bool {
+/// Emergency global kill switch for port/agent forwarding. It can only tighten
+/// the per-target `allow_port_forwarding` setting, never loosen it.
+fn env_denies_port_forwarding() -> bool {
     std::env::var("WARPGATE_DENY_PORT_FORWARDING")
-        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
         .unwrap_or(false)
 }
 use uuid::Uuid;
@@ -192,6 +198,10 @@ pub struct ServerSession {
     keyboard_interactive_state: Option<PendingKeyboardInteractiveAuth>,
     cached_successful_ticket_auth: Option<CachedSuccessfulTicketAuth>,
     allowed_auth_methods: MethodSet,
+    /// Decided when a target session starts, from the target's options; never
+    /// from the client. Defaults to false so a session that has not admitted a
+    /// target cannot forward anything.
+    allow_port_forwarding: bool,
     /// Track the state of a client snooping around pre-auth
     probe: ProbeState,
     /// Closes the client connection at teardown. Without it the connection
@@ -355,6 +365,7 @@ impl ServerSession {
             keyboard_interactive_state: None,
             cached_successful_ticket_auth: None,
             allowed_auth_methods: get_allowed_auth_methods(services).await?,
+            allow_port_forwarding: false,
             probe: ProbeState::NoAttempt,
             client_closer: Some(client_closer),
         };
@@ -839,6 +850,7 @@ impl ServerSession {
 
     /// The dial consumes the capability minted when the target session started.
     async fn connect_remote(&mut self, admitted: AdmittedTarget<TargetSSHOptions>) -> Result<()> {
+        self.allow_port_forwarding = admitted.options().allow_port_forwarding;
         let ssh_chain = resolve_approved_ssh_chain(&self.services, admitted).await?;
 
         let visual_chain = self.make_visual_connection_chain(&ssh_chain[..]).await?;
@@ -1696,9 +1708,11 @@ impl ServerSession {
         params: DirectTCPIPParams,
         open_handle: ChannelOpenHandle,
     ) {
-        if deny_port_forwarding() {
+        if !self.port_forwarding_allowed() {
             warn!(%channel, "Refusing direct-tcpip channel: port forwarding disabled");
-            let id = self.channels.begin_client_open(channel, false, open_handle, None);
+            let id = self
+                .channels
+                .begin_client_open(channel, false, open_handle, None);
             self.channels
                 .reject_client_open(id, ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
@@ -1732,9 +1746,11 @@ impl ServerSession {
         path: String,
         open_handle: ChannelOpenHandle,
     ) {
-        if deny_port_forwarding() {
+        if !self.port_forwarding_allowed() {
             warn!(%channel, "Refusing direct streamlocal channel: port forwarding disabled");
-            let id = self.channels.begin_client_open(channel, false, open_handle, None);
+            let id = self
+                .channels
+                .begin_client_open(channel, false, open_handle, None);
             self.channels
                 .reject_client_open(id, ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
@@ -2139,7 +2155,7 @@ impl ServerSession {
     }
 
     async fn _tcpip_forward(&mut self, address: String, port: u32, reply: oneshot::Sender<bool>) {
-        if deny_port_forwarding() {
+        if !self.port_forwarding_allowed() {
             warn!(%address, %port, "Refusing remote port forward: port forwarding disabled");
             let _ = reply.send(false);
             return;
@@ -2155,7 +2171,7 @@ impl ServerSession {
     }
 
     async fn _streamlocal_forward(&mut self, socket_path: String, reply: oneshot::Sender<bool>) {
-        if deny_port_forwarding() {
+        if !self.port_forwarding_allowed() {
             warn!(%socket_path, "Refusing remote socket forward: port forwarding disabled");
             let _ = reply.send(false);
             return;
@@ -2180,10 +2196,16 @@ impl ServerSession {
         });
     }
 
+    /// Port/agent forwarding is allowed only when the admitted target enables
+    /// it and the emergency global switch is off.
+    fn port_forwarding_allowed(&self) -> bool {
+        self.allow_port_forwarding && !env_denies_port_forwarding()
+    }
+
     /// Returns whether the request was forwarded; `false` makes the caller
     /// answer the client with a request failure.
     fn _agent_forward(&self, server_channel_id: ServerChannelId) -> Result<bool> {
-        if deny_port_forwarding() {
+        if !self.port_forwarding_allowed() {
             warn!(%server_channel_id, "Refusing agent forwarding: port forwarding disabled");
             return Ok(false);
         }
