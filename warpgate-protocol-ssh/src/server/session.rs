@@ -2106,10 +2106,10 @@ impl ServerSession {
                 .unwrap_or_default();
             let target = self.file_transfer_target.as_deref();
             let upload = file_transfer_policy::authorize(
-                user, target, file_transfer_policy::Protocol::Scp, file_transfer_policy::Direction::Upload,
+                user, target, file_transfer_policy::Protocol::Sftp, file_transfer_policy::Direction::Upload,
             );
             let download = file_transfer_policy::authorize(
-                user, target, file_transfer_policy::Protocol::Scp, file_transfer_policy::Direction::Download,
+                user, target, file_transfer_policy::Protocol::Sftp, file_transfer_policy::Direction::Download,
             );
             if !(upload && download) {
                 warn!(channel=%channel_id, user, "SFTP denied: both directions are not allowed");

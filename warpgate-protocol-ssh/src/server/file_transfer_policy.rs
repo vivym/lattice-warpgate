@@ -29,6 +29,7 @@ use super::exec_recording::is_scp_transfer;
 pub(super) enum Protocol {
     Scp,
     Rsync,
+    Sftp,
 }
 
 impl Protocol {
@@ -36,6 +37,7 @@ impl Protocol {
         match self {
             Self::Scp => "scp",
             Self::Rsync => "rsync",
+            Self::Sftp => "sftp",
         }
     }
 }
