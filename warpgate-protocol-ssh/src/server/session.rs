@@ -62,6 +62,7 @@ use super::channel_writer::ChannelWriter;
 use super::client_closer::ClientCloser;
 use super::event_intake::EventIntake;
 use super::exec_recording::is_scp_transfer;
+use super::file_transfer_policy;
 use super::russh_handler::ServerHandlerEvent;
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
@@ -184,6 +185,9 @@ pub struct ServerSession {
     server_handle: Arc<Mutex<WarpgateServerHandle>>,
     target: TargetSelection,
     target_session: TargetSessionState,
+    /// Target name captured when the target is admitted; used by the SSH
+    /// file-transfer policy after TargetSelection is consumed.
+    file_transfer_target: Option<String>,
     hub: EventHub<Event>,
     event_sender: EventSender<Event>,
     intake: EventIntake<Event>,
@@ -355,6 +359,7 @@ impl ServerSession {
                 recordings: vec![],
                 direct_opens: vec![],
             },
+            file_transfer_target: None,
             hub,
             event_sender: event_sender.clone(),
             intake,
@@ -851,6 +856,7 @@ impl ServerSession {
     /// The dial consumes the capability minted when the target session started.
     async fn connect_remote(&mut self, admitted: AdmittedTarget<TargetSSHOptions>) -> Result<()> {
         self.allow_port_forwarding = admitted.options().allow_port_forwarding;
+        self.file_transfer_target = Some(admitted.target().name.clone());
         let ssh_chain = resolve_approved_ssh_chain(&self.services, admitted).await?;
 
         let visual_chain = self.make_visual_connection_chain(&ssh_chain[..]).await?;
@@ -1225,9 +1231,9 @@ impl ServerSession {
             }
 
             ServerHandlerEvent::SubsystemRequest(server_channel_id, name, reply) => {
-                self._channel_subsystem_request(server_channel_id, name)
+                let allowed = self._channel_subsystem_request(server_channel_id, name)
                     .await?;
-                let _ = reply.send(true);
+                let _ = reply.send(allowed);
             }
 
             ServerHandlerEvent::PtyRequest(server_channel_id, request, reply) => {
@@ -1336,8 +1342,8 @@ impl ServerSession {
             }
 
             ServerHandlerEvent::ExecRequest(channel, data, reply) => {
-                self._channel_exec_request(channel, data).await?;
-                let _ = reply.send(true);
+                let allowed = self._channel_exec_request(channel, data).await?;
+                let _ = reply.send(allowed);
             }
 
             ServerHandlerEvent::ChannelOpenDirectTcpIp(channel, params, reply) => {
@@ -1937,7 +1943,7 @@ impl ServerSession {
         &mut self,
         server_channel_id: ServerChannelId,
         data: Bytes,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let channel_id = self.map_channel(server_channel_id)?;
         let command = std::str::from_utf8(&data).inspect_err(|_| {
             error!(channel=%channel_id, ?data, "Requested exec - invalid UTF-8");
@@ -1946,6 +1952,23 @@ impl ServerSession {
 
         let _ = self.maybe_connect_remote().await;
         self.maybe_start_target_selection_menu(channel_id).await?;
+
+        if let Some((protocol, direction)) = file_transfer_policy::classify_exec(command) {
+            let user = self
+                .user_info
+                .as_ref()
+                .map(|info| info.username.as_str())
+                .unwrap_or_default();
+            if !file_transfer_policy::authorize(
+                user,
+                self.file_transfer_target.as_deref(),
+                protocol,
+                direction,
+            ) {
+                warn!(channel=%channel_id, user, "SSH file transfer denied by Lattice policy");
+                return Ok(false);
+            }
+        }
 
         let should_record = !is_scp_transfer(command)
             || Parameters::Entity::get(&self.services.db)
@@ -1970,7 +1993,7 @@ impl ServerSession {
             channel_id,
             ChannelOperation::RequestExec(command.to_string()),
         ));
-        Ok(())
+        Ok(true)
     }
 
     async fn start_terminal_recording(
@@ -2071,14 +2094,33 @@ impl ServerSession {
         &mut self,
         server_channel_id: ServerChannelId,
         name: String,
-    ) -> Result<(), SshClientError> {
+    ) -> Result<bool, SshClientError> {
         let channel_id = self.map_channel(server_channel_id)?;
         info!(channel=%channel_id, "Requesting subsystem {}", &name);
         let _ = self.maybe_connect_remote().await;
+        if name.eq_ignore_ascii_case("sftp") {
+            let user = self
+                .user_info
+                .as_ref()
+                .map(|info| info.username.as_str())
+                .unwrap_or_default();
+            let target = self.file_transfer_target.as_deref();
+            let upload = file_transfer_policy::authorize(
+                user, target, file_transfer_policy::Protocol::Scp, file_transfer_policy::Direction::Upload,
+            );
+            let download = file_transfer_policy::authorize(
+                user, target, file_transfer_policy::Protocol::Scp, file_transfer_policy::Direction::Download,
+            );
+            if !(upload && download) {
+                warn!(channel=%channel_id, user, "SFTP denied: both directions are not allowed");
+                return Ok(false);
+            }
+        }
         self.send_command(RCCommand::Channel(
             channel_id,
             ChannelOperation::RequestSubsystem(name),
-        ))
+        ))?;
+        Ok(true)
     }
 
     async fn _data(&mut self, server_channel_id: ServerChannelId, data: Bytes) -> Result<()> {

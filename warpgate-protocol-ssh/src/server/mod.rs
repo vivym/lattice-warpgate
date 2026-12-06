@@ -2,6 +2,7 @@ mod channel_registry;
 mod channel_writer;
 mod client_closer;
 mod event_intake;
+mod file_transfer_policy;
 mod exec_recording;
 mod russh_handler;
 mod service_output;

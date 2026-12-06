@@ -20,6 +20,7 @@ ratatui = { version = "0.30", default-features = false, features = [
 russh.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 termcolor = { version = "1", default-features = false }
 termwiz = { version = "0.23", default-features = false }
 thiserror.workspace = true
