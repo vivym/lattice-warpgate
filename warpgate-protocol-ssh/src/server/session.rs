@@ -30,6 +30,16 @@ fn env_denies_port_forwarding() -> bool {
         })
         .unwrap_or(false)
 }
+/// Per-channel file-transfer byte budget (policy `max_bytes`).
+struct TransferBudget {
+    used: u64,
+    limit: u64,
+    user: String,
+    target: String,
+    protocol: String,
+    direction: String,
+}
+
 use uuid::Uuid;
 use warpgate_common::auth::{
     AuthCredential, AuthResult, AuthSelector, AuthState, AuthStateUserInfo, CredentialKind,
@@ -188,6 +198,8 @@ pub struct ServerSession {
     /// Target name captured when the target is admitted; used by the SSH
     /// file-transfer policy after TargetSelection is consumed.
     file_transfer_target: Option<String>,
+    /// Cumulative channel-data bytes per file-transfer channel.
+    transfer_budgets: HashMap<Uuid, TransferBudget>,
     hub: EventHub<Event>,
     event_sender: EventSender<Event>,
     intake: EventIntake<Event>,
@@ -360,6 +372,7 @@ impl ServerSession {
                 direct_opens: vec![],
             },
             file_transfer_target: None,
+            transfer_budgets: HashMap::new(),
             hub,
             event_sender: event_sender.clone(),
             intake,
@@ -1968,6 +1981,27 @@ impl ServerSession {
                 warn!(channel=%channel_id, user, "SSH file transfer denied by Lattice policy");
                 return Ok(false);
             }
+            if let (Some(limit), Some(target)) = (
+                file_transfer_policy::max_bytes_for(
+                    user,
+                    self.file_transfer_target.as_deref(),
+                    protocol,
+                    direction,
+                ),
+                self.file_transfer_target.clone(),
+            ) {
+                self.transfer_budgets.insert(
+                    channel_id,
+                    TransferBudget {
+                        used: 0,
+                        limit: limit.max(0) as u64,
+                        user: user.to_owned(),
+                        target,
+                        protocol: protocol.as_str().to_owned(),
+                        direction: direction.as_str().to_owned(),
+                    },
+                );
+            }
         }
 
         let should_record = !is_scp_transfer(command)
@@ -2115,6 +2149,24 @@ impl ServerSession {
                 warn!(channel=%channel_id, user, "SFTP denied: both directions are not allowed");
                 return Ok(false);
             }
+            let limit = file_transfer_policy::max_bytes_for(
+                user, target, file_transfer_policy::Protocol::Sftp, file_transfer_policy::Direction::Upload,
+            ).or_else(|| file_transfer_policy::max_bytes_for(
+                user, target, file_transfer_policy::Protocol::Sftp, file_transfer_policy::Direction::Download,
+            ));
+            if let (Some(limit), Some(target)) = (limit, target.map(str::to_owned)) {
+                self.transfer_budgets.insert(
+                    channel_id,
+                    TransferBudget {
+                        used: 0,
+                        limit: limit.max(0) as u64,
+                        user: user.to_owned(),
+                        target,
+                        protocol: "sftp".to_owned(),
+                        direction: "bidirectional".to_owned(),
+                    },
+                );
+            }
         }
         self.send_command(RCCommand::Channel(
             channel_id,
@@ -2126,6 +2178,31 @@ impl ServerSession {
     async fn _data(&mut self, server_channel_id: ServerChannelId, data: Bytes) -> Result<()> {
         let channel_id = self.map_channel(server_channel_id)?;
         debug!(channel=%server_channel_id.0, ?data, "Data");
+        if let Some(budget) = self.transfer_budgets.get_mut(&channel_id) {
+            budget.used = budget.used.saturating_add(data.len() as u64);
+            if budget.limit > 0 && budget.used > budget.limit {
+                let (used, limit, user, target, protocol, direction) = (
+                    budget.used,
+                    budget.limit,
+                    budget.user.clone(),
+                    budget.target.clone(),
+                    budget.protocol.clone(),
+                    budget.direction.clone(),
+                );
+                file_transfer_policy::audit_size(
+                    &user,
+                    &target,
+                    &protocol,
+                    &direction,
+                    used as i64,
+                    limit as i64,
+                );
+                self.transfer_budgets.remove(&channel_id);
+                self.channels.close(channel_id);
+                self.request_disconnect();
+                return Err(anyhow::anyhow!("file transfer size limit exceeded"));
+            }
+        }
         let has_pty = self.channels.get(&channel_id).is_some_and(Channel::has_pty);
         // Only a terminal turns Ctrl-C into a 0x03 byte. On a forwarded
         // connection it's payload — RDP's first packet starts with 0x03, and

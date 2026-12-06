@@ -36,7 +36,7 @@ pub(super) enum Protocol {
 }
 
 impl Protocol {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Scp => "scp",
             Self::Rsync => "rsync",
@@ -52,7 +52,7 @@ pub(super) enum Direction {
 }
 
 impl Direction {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Upload => "upload",
             Self::Download => "download",
@@ -81,6 +81,8 @@ struct Rule {
     #[serde(default = "star")]
     direction: String,
     allow: bool,
+    #[serde(default)]
+    max_bytes: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +234,8 @@ fn audit(
     allow: bool,
     reason: &str,
     policy_version: Option<i64>,
+    bytes: Option<i64>,
+    limit: Option<i64>,
 ) {
     let event_id = uuid::Uuid::new_v4().to_string();
     let line = serde_json::json!({
@@ -290,12 +294,12 @@ pub(super) fn authorize(
     direction: Direction,
 ) -> bool {
     let Some(target) = target else {
-        audit(user, "", protocol.as_str(), direction.as_str(), false, "no selected target", None);
+        audit(user, "", protocol.as_str(), direction.as_str(), false, "no selected target", None, None, None);
         return false;
     };
     let Some(policy) = load_policy() else {
         if policy_path().is_some() || bundle_path().is_some() {
-            audit(user, target, protocol.as_str(), direction.as_str(), false, "policy unavailable", None);
+            audit(user, target, protocol.as_str(), direction.as_str(), false, "policy unavailable", None, None, None);
             return false;
         }
         return true;
@@ -325,8 +329,54 @@ pub(super) fn authorize(
             "would-deny (observe)"
         },
         policy.version,
+        None,
+        None,
     );
     allow || !enforced
+}
+
+/// Maximum bytes for the matched rule, if one is configured.
+pub(super) fn max_bytes_for(
+    user: &str,
+    target: Option<&str>,
+    protocol: Protocol,
+    direction: Direction,
+) -> Option<i64> {
+    let target = target?;
+    let policy = load_policy()?;
+    let mut out = None;
+    for rule in &policy.rules {
+        if matches(&rule.user, user)
+            && matches(&rule.target, target)
+            && (rule.protocol == "*" || rule.protocol.eq_ignore_ascii_case(protocol.as_str()))
+            && (rule.direction == "*" || rule.direction.eq_ignore_ascii_case(direction.as_str()))
+        {
+            out = rule.max_bytes;
+        }
+    }
+    out
+}
+
+/// Audit a size-limit denial with byte counters.
+pub(super) fn audit_size(
+    user: &str,
+    target: &str,
+    protocol: &str,
+    direction: &str,
+    bytes: i64,
+    limit: i64,
+) {
+    audit(
+        user,
+        target,
+        protocol,
+        direction,
+        false,
+        "size_limit",
+        None,
+        Some(bytes),
+        Some(limit),
+    );
 }
 
 /// Classify an SSH exec command as a file transfer. Shell expressions that are
