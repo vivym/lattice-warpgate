@@ -90,8 +90,25 @@ fn policy_path() -> Option<PathBuf> {
     std::env::var_os("LATTICE_FILE_POLICY_FILE").map(PathBuf::from)
 }
 
+fn max_age_secs() -> Option<u64> {
+    std::env::var("LATTICE_FILE_POLICY_MAX_AGE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+}
+
 fn load_policy() -> Option<PolicyFile> {
     let path = policy_path()?;
+    if let (Some(max_age), Ok(metadata)) = (max_age_secs(), std::fs::metadata(&path)) {
+        if let Ok(modified) = metadata.modified() {
+            if let Ok(age) = modified.elapsed() {
+                if age.as_secs() > max_age {
+                    warn!(path=%path.display(), age_s=age.as_secs(), max_age, "SSH file-transfer policy is stale; failing closed");
+                    return None;
+                }
+            }
+        }
+    }
     match std::fs::read_to_string(&path) {
         Ok(body) => match serde_json::from_str::<PolicyFile>(&body) {
             Ok(policy) => Some(policy),
