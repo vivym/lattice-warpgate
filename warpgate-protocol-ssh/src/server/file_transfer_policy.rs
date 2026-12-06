@@ -19,7 +19,10 @@
 //! commands and the SFTP subsystem are classified; shell commands (including
 //! `cat`/`tar`) are deliberately allowed and audited by session recording.
 
+use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
@@ -63,6 +66,8 @@ struct PolicyFile {
     default: bool,
     #[serde(default)]
     rules: Vec<Rule>,
+    #[serde(default)]
+    version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +81,90 @@ struct Rule {
     #[serde(default = "star")]
     direction: String,
     allow: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignedEnvelope {
+    payload: String,
+    signature: String,
+    policy_hash: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignedPayload {
+    version: i64,
+    issued_at: i64,
+    expires_at: i64,
+    #[serde(default)]
+    default_allow: bool,
+    #[serde(default)]
+    rules: Vec<Rule>,
+}
+
+fn bundle_path() -> Option<PathBuf> {
+    std::env::var_os("LATTICE_POLICY_BUNDLE_FILE").map(PathBuf::from)
+}
+
+fn pubkey_path() -> Option<PathBuf> {
+    std::env::var_os("LATTICE_POLICY_PUBKEY_FILE").map(PathBuf::from)
+}
+
+fn enforce() -> bool {
+    !matches!(
+        std::env::var("LATTICE_POLICY_BUNDLE_ENFORCE").as_deref(),
+        Ok("false") | Ok("0")
+    )
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    let value = value.trim();
+    let mut out = Vec::with_capacity(value.len() / 2);
+    let bytes = value.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
+fn load_signed_policy(path: &PathBuf) -> Option<PolicyFile> {
+    let body = std::fs::read_to_string(path).ok()?;
+    let envelope: SignedEnvelope = serde_json::from_str(&body).ok()?;
+    let payload = base64::engine::general_purpose::STANDARD
+        .decode(envelope.payload.as_bytes())
+        .ok()?;
+    let signature = base64::engine::general_purpose::STANDARD
+        .decode(envelope.signature.as_bytes())
+        .ok()?;
+    let key_path = pubkey_path()?;
+    let key_hex = std::fs::read_to_string(&key_path).ok()?;
+    let key_bytes: [u8; 32] = decode_hex(&key_hex)?.try_into().ok()?;
+    let key = VerifyingKey::from_bytes(&key_bytes).ok()?;
+    let signature = Signature::from_slice(&signature).ok()?;
+    key.verify_strict(&payload, &signature).ok()?;
+    let hash = hex::encode(Sha256::digest(&payload));
+    if hash != envelope.policy_hash.trim().to_ascii_lowercase() {
+        warn!("signed file-transfer policy hash mismatch; failing closed");
+        return None;
+    }
+    let payload: SignedPayload = serde_json::from_slice(&payload).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    if payload.expires_at <= now || payload.issued_at > now + 5 || payload.version <= 0 {
+        warn!(version=payload.version, "signed file-transfer policy expired/invalid; failing closed");
+        return None;
+    }
+    Some(PolicyFile {
+        default: payload.default_allow,
+        rules: payload.rules,
+        version: Some(payload.version),
+    })
 }
 
 fn star() -> String {
@@ -98,6 +187,9 @@ fn max_age_secs() -> Option<u64> {
 }
 
 fn load_policy() -> Option<PolicyFile> {
+    if let Some(path) = bundle_path() {
+        return load_signed_policy(&path);
+    }
     let path = policy_path()?;
     if let (Some(max_age), Ok(metadata)) = (max_age_secs(), std::fs::metadata(&path)) {
         if let Ok(modified) = metadata.modified() {
@@ -128,8 +220,23 @@ fn audit_path() -> Option<PathBuf> {
     std::env::var_os("LATTICE_FILE_POLICY_AUDIT_FILE").map(PathBuf::from)
 }
 
-fn audit(user: &str, target: &str, protocol: &str, direction: &str, allow: bool, reason: &str) {
+fn audit_spool_path() -> Option<PathBuf> {
+    std::env::var_os("LATTICE_POLICY_AUDIT_SPOOL").map(PathBuf::from)
+}
+
+fn audit(
+    user: &str,
+    target: &str,
+    protocol: &str,
+    direction: &str,
+    allow: bool,
+    reason: &str,
+    policy_version: Option<i64>,
+) {
+    let event_id = uuid::Uuid::new_v4().to_string();
     let line = serde_json::json!({
+        "event_id": event_id,
+        "policy_version": policy_version,
         "event": "file.transfer.authorize",
         "transport": "ssh",
         "user": user,
@@ -143,7 +250,24 @@ fn audit(user: &str, target: &str, protocol: &str, direction: &str, allow: bool,
             .map(|d| d.as_millis())
             .unwrap_or(0),
     });
-    if let Some(path) = audit_path() {
+    if let Some(dir) = audit_spool_path() {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{event_id}.json"));
+        let tmp = dir.join(format!(".{event_id}.tmp"));
+        if let Ok(body) = serde_json::to_vec(&line) {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+            {
+                let _ = file.write_all(&body);
+                let _ = file.sync_all();
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    } else if let Some(path) = audit_path() {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{line}");
@@ -166,12 +290,12 @@ pub(super) fn authorize(
     direction: Direction,
 ) -> bool {
     let Some(target) = target else {
-        audit(user, "", protocol.as_str(), direction.as_str(), false, "no selected target");
+        audit(user, "", protocol.as_str(), direction.as_str(), false, "no selected target", None);
         return false;
     };
     let Some(policy) = load_policy() else {
-        if policy_path().is_some() {
-            audit(user, target, protocol.as_str(), direction.as_str(), false, "policy unavailable");
+        if policy_path().is_some() || bundle_path().is_some() {
+            audit(user, target, protocol.as_str(), direction.as_str(), false, "policy unavailable", None);
             return false;
         }
         return true;
@@ -186,15 +310,23 @@ pub(super) fn authorize(
             allow = rule.allow;
         }
     }
+    let enforced = enforce();
     audit(
         user,
         target,
         protocol.as_str(),
         direction.as_str(),
         allow,
-        if allow { "allowed" } else { "denied by policy" },
+        if allow {
+            "allowed"
+        } else if enforced {
+            "denied by policy"
+        } else {
+            "would-deny (observe)"
+        },
+        policy.version,
     );
-    allow
+    allow || !enforced
 }
 
 /// Classify an SSH exec command as a file transfer. Shell expressions that are
