@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.31.0-18-ge419220fe-modified"
+    "version": "v0.31.1-6-g65789f445-modified"
   },
   "servers": [
     {
@@ -9611,7 +9611,8 @@
           "port",
           "username",
           "allow_insecure_algos",
-          "auth"
+          "auth",
+          "allow_port_forwarding"
         ],
         "properties": {
           "host": {
@@ -9634,6 +9635,10 @@
           "jump_host": {
             "type": "string",
             "format": "uuid"
+          },
+          "allow_port_forwarding": {
+            "type": "boolean",
+            "description": "Whether the client may use direct-tcpip, streamlocal, remote forwarding\nor agent forwarding over this target's session. Defaults to true to\nstay compatible with upstream behaviour; Lattice targets set it false."
           }
         }
       },

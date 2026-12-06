@@ -36,6 +36,7 @@
                     host: '192.168.0.1',
                     port: DEFAULT_PORTS.Ssh,
                     username: 'root',
+                    allowPortForwarding: false,
                     allowInsecureAlgos: false,
                     auth: {
                         kind: 'PublicKey' as const,
